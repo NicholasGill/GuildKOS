@@ -1,0 +1,5 @@
+# WoW saved variables are per-account and should not be committed
+*.bak
+*.tmp
+.DS_Store
+Thumbs.db

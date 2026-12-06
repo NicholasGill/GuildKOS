@@ -1,0 +1,10 @@
+## Interface: 16001
+## Title: |cffff3333Guild KoS|r
+## Notes: Shared guild Kill-on-Sight list. Alerts you when a listed enemy player is nearby and syncs the list with guildmates running the addon.
+## Author: haveno
+## Version: 1.2.1
+## SavedVariables: GuildKoSDB
+
+Core.lua
+UI.lua
+LFG.lua
