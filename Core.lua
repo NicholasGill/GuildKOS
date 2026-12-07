@@ -663,7 +663,6 @@ end
 
 local cleuStats = { seen = 0, toMe = 0, secret = 0 }
 local lastTargeter   -- { name, realm, time }: last enemy player seen targeting you in combat
-local warnedNoKiller = false
 local lastTargeterScan = 0
 
 local function SafeBool(fn, ...)
@@ -783,10 +782,6 @@ local function OnPlayerDead()
     if not db.settings.killPrompt then return end
     if itype == "pvp" or itype == "arena" then return end
     if not name then
-        if cleuStats.toMe == 0 and not warnedNoKiller then
-            warnedNoKiller = true
-            Print("Couldn't tell who killed you — the combat log isn't reaching addons. /kos deathdebug for details.")
-        end
         return
     end
     name, realm = ProperName(name), NormRealm(realm)

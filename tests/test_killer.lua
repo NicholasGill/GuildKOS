@@ -127,10 +127,18 @@ test("enemy target who isn't targeting you is not blamed", function()
         units = { target = targeter({ targetsMe = false }) } }).login()
     A.fire("PLAYER_DEAD")
     eq(#A.env.__popups, 0, "popups")
-    ok(A.chatHas("combat log isn't reaching addons"), "explains why")
+end)
+
+test("dying to a mob shows nothing", function()
+    local A = H.New({ badEvents = { COMBAT_LOG_EVENT_UNFILTERED = true },
+        units = { target = { name = "Murloc Raider", npc = true, hostile = true, targetsMe = true } } }).login()
+    A.env.__inCombat = true
+    A.tick(1)
     A.env.__chat = {}
     A.fire("PLAYER_DEAD")
-    ok(not A.chatHas("combat log isn't reaching addons"), "explains only once")
+    eq(#A.env.__popups, 0, "popups")
+    eq(#A.env.__chat, 0, "chat messages")
+    eq(A.db().deathLog[1].killer, "none", "still logged for debugging")
 end)
 
 test("enemy who targeted you long before you died is not blamed", function()
