@@ -32,6 +32,7 @@ local function NewFrame(env)
         if env.__badEvents[ev] then error("Attempt to register unknown event \"" .. ev .. "\"") end
         self.__events[ev] = true
     end)
+    rawset(f, "RegisterUnitEvent", function(self, ev) self.__events[ev] = true end)
     rawset(f, "UnregisterEvent", function(self, ev) self.__events[ev] = nil end)
     rawset(f, "SetScript", function(self, k, fn) self.__scripts[k] = fn end)
     rawset(f, "GetScript", function(self, k) return self.__scripts[k] end)
@@ -55,6 +56,7 @@ function H.New(opts)
     env.__badEvents = opts.badEvents or {}
     env.__now = 1000
     env.__units = opts.units or {}
+    env.__plates = opts.plates or {}
     env.__inGuild = opts.inGuild ~= false
     env.__instance = opts.instance or "none"
     env.__zone, env.__subzone = opts.zone or "Duskwood", opts.subzone or ""
@@ -134,7 +136,13 @@ function H.New(opts)
     end
     env.UnitExists = function(unit) return unit == "player" or U(unit) ~= nil end
     env.UnitIsPlayer = function(unit) return unit == "player" or (U(unit) ~= nil and not U(unit).npc) end
-    env.UnitIsUnit = function(a, b) return a == b end
+    env.UnitIsUnit = function(a, b)
+        if a == b then return true end
+        local base = b == "player" and a:match("^(.+)target$")
+        return base ~= nil and U(base) ~= nil and U(base).targetsMe == true
+    end
+    env.__inCombat = false
+    env.UnitAffectingCombat = function() return env.__inCombat end
     env.UnitIsFriend = function(_, unit) local u = U(unit); return u ~= nil and not u.hostile end
     env.UnitCanAttack = function(_, unit) local u = U(unit); return u ~= nil and u.hostile == true end
     env.UnitGUID = function(unit)
@@ -144,7 +152,7 @@ function H.New(opts)
     env.UnitLevel = function(unit) local u = U(unit); return u and u.level or 60 end
     env.UnitClass = function(unit) local u = U(unit); if u then return u.class, u.classFile end end
     env.C_NamePlate = {
-        GetNamePlates = function() return opts.plates or {} end,
+        GetNamePlates = function() return env.__plates end,
         GetNamePlateForUnit = function() return nil end,
     }
 
@@ -159,6 +167,7 @@ function H.New(opts)
     env.issecretvalue = function(v) return v == H.SECRET end
     env.wipe = function(t) for k in pairs(t) do t[k] = nil end return t end
     env.tinsert = table.insert
+    env.date = os.date
 
     env.GuildKoSDB = opts.db
 
@@ -201,6 +210,33 @@ function H.New(opts)
     function A.combatLog(sub, srcGUID, srcName, srcFlags, dstGUID)
         env.__cleu = { env.__now, sub, false, srcGUID, srcName, srcFlags, 0, dstGUID or "Player-1-ME", "Me", 0, 0 }
         A.fire("COMBAT_LOG_EVENT_UNFILTERED")
+    end
+
+    -- Feed a death recorded in GuildKoSDB.deathLog back through the addon.
+    function A.replayDeath(rec)
+        local deathAt = env.__now + 100
+        local function val(v) if v == "<secret>" then return H.SECRET end return v end
+        local steps = {}
+        for _, h in ipairs(rec.hits or {}) do steps[#steps + 1] = { at = h.secondsBeforeDeath, hit = h } end
+        for i, t in ipairs(rec.targeters or {}) do steps[#steps + 1] = { at = t.secondsBeforeDeath, tgt = t, i = i } end
+        table.sort(steps, function(a, b) return a.at > b.at end)
+        env.__instance = rec.instance or "none"
+        for _, s in ipairs(steps) do
+            env.__now = deathAt - s.at
+            if s.hit then
+                local h = s.hit
+                A.combatLog(val(h.sub), val(h.srcGUID), val(h.srcName), val(h.srcFlags))
+            else
+                local token = "nameplate" .. s.i
+                env.__units[token] = { name = val(s.tgt.unitName), realm = val(s.tgt.unitRealm),
+                    guid = "Player-1-" .. tostring(s.tgt.name), hostile = true, targetsMe = true }
+                env.__plates[#env.__plates + 1] = { namePlateUnitToken = token }
+                A.fire("UNIT_HEALTH", "player")
+            end
+        end
+        env.__now = deathAt
+        A.fire("PLAYER_DEAD")
+        return env.__popups[#env.__popups]
     end
 
     return A

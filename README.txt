@@ -74,3 +74,8 @@ TESTS
   Install LuaJIT (brew install luajit), then from this folder run:
     luajit tests/run.lua
   The tests fake the WoW API, so they run outside the game.
+
+  Real deaths: the addon saves its last 5 deaths in GuildKoSDB.deathLog
+  (WTF/Account/<account>/SavedVariables/GuildKoS.lua, written on /reload or logout).
+  To keep one as a test, save it as tests/deaths/<name>.lua:
+    return { record = { ...one deathLog entry... }, expect = "First Last" }

@@ -661,10 +661,58 @@ local function NameForGUID(guid, logName)
     return logName, nil
 end
 
+local cleuStats = { seen = 0, toMe = 0, secret = 0 }
+local lastTargeter   -- { name, realm, time }: last enemy player seen targeting you in combat
+local warnedNoKiller = false
+local lastTargeterScan = 0
+
+local function SafeBool(fn, ...)
+    local ok, v = pcall(fn, ...)
+    return ok and not IsSecret(v) and v and true or false
+end
+
+-- Raw observations kept for the death log (saved so a real death can be replayed in tests).
+local recentHits, recentTargeters = {}, {}
+local function Raw(v) if IsSecret(v) then return "<secret>" end return v end
+local function Remember(buf, rec)
+    buf[#buf + 1] = rec
+    if #buf > 10 then table.remove(buf, 1) end
+end
+
+-- The combat log can be hidden from addons on the modern client, so also note
+-- any enemy player who is targeting you while you're fighting.
+local function ScanTargeters()
+    for _, u in ipairs(NearbyUnits()) do
+        if SafeBool(UnitExists, u) and SafeBool(UnitIsPlayer, u)
+            and SafeBool(UnitCanAttack, "player", u) and SafeBool(UnitIsUnit, u .. "target", "player") then
+            local n, r = UnitBestName(u)
+            if n then
+                lastTargeter = { name = n, realm = r, time = GetTime() }
+                local last = recentTargeters[#recentTargeters]
+                if last and last.name == n then
+                    last.time = GetTime()
+                else
+                    local okN, rawName, rawRealm = pcall(UnitName, u)
+                    Remember(recentTargeters, { time = GetTime(), name = n, realm = r,
+                        unitName = okN and Raw(rawName) or nil, unitRealm = okN and Raw(rawRealm) or nil })
+                end
+            end
+        end
+    end
+end
+
 local function OnCombatLog()
+    cleuStats.seen = cleuStats.seen + 1
     local _, sub, _, srcGUID, srcName, srcFlags, _, dstGUID = CombatLogGetCurrentEventInfo()
-    if IsSecret(dstGUID) or dstGUID ~= myGUID then return end
-    if IsSecret(sub) or IsSecret(srcGUID) or IsSecret(srcName) or IsSecret(srcFlags) then return end
+    if IsSecret(dstGUID) then cleuStats.secret = cleuStats.secret + 1 return end
+    if dstGUID ~= myGUID then return end
+    cleuStats.toMe = cleuStats.toMe + 1
+    Remember(recentHits, { time = GetTime(), sub = Raw(sub), srcGUID = Raw(srcGUID),
+        srcName = Raw(srcName), srcFlags = Raw(srcFlags) })
+    if IsSecret(sub) or IsSecret(srcGUID) or IsSecret(srcName) or IsSecret(srcFlags) then
+        cleuStats.secret = cleuStats.secret + 1
+        return
+    end
     if type(srcName) ~= "string" or type(srcFlags) ~= "number" then return end
     if not (sub:find("_DAMAGE$") or sub == "SPELL_INSTAKILL") then return end
     if bit.band(srcFlags, FLAG_PLAYER) == 0 or bit.band(srcFlags, FLAG_HOSTILE) == 0 then return end
@@ -693,24 +741,54 @@ local function FixDoubledNames()
     end
 end
 
-local function OnPlayerDead()
-    local a = lastAttacker
-    lastAttacker = nil
-    if not db.settings.killPrompt then return end
-    local _, itype = IsInInstance()
-    if itype == "pvp" or itype == "arena" then return end
-    local name, realm
-    if a and GetTime() - a.time <= KILLER_WINDOW then
-        name, realm = a.name, a.realm
-    elseif not combatLogOK and UnitExists("target") then
-        -- no combat log on this client: best guess is the enemy player you were fighting
-        local okP, isPlayer = pcall(UnitIsPlayer, "target")
-        local okA, canAttack = pcall(UnitCanAttack, "player", "target")
-        if okP and okA and not IsSecret(isPlayer) and not IsSecret(canAttack) and isPlayer and canAttack then
-            name, realm = UnitBestName("target")
+local function Fresh(rec) return rec and GetTime() - rec.time <= KILLER_WINDOW end
+
+-- Save what the addon saw around a death (last 5 deaths) so it can be turned into a test.
+local function LogDeath(itype, a, t, name, source)
+    local now = GetTime()
+    local function ago(list)
+        local out = {}
+        for _, r in ipairs(list) do
+            local c = {}
+            for k, v in pairs(r) do c[k] = v end
+            c.time, c.secondsBeforeDeath = nil, math.floor((now - r.time) * 10) / 10
+            out[#out + 1] = c
         end
+        return out
     end
-    if not name then return end
+    db.deathLog = db.deathLog or {}
+    table.insert(db.deathLog, {
+        when = date("%Y-%m-%d %H:%M:%S"), zone = Zone(), instance = itype,
+        combatLog = combatLogOK, seen = cleuStats.seen, toMe = cleuStats.toMe, hidden = cleuStats.secret,
+        hits = ago(recentHits), targeters = ago(recentTargeters),
+        fromCombatLog = a and a.name, fromTargeting = t and t.name,
+        killer = name or "none", source = source or "none",
+    })
+    while #db.deathLog > 5 do table.remove(db.deathLog, 1) end
+    wipe(recentHits); wipe(recentTargeters)
+end
+
+local function OnPlayerDead()
+    pcall(ScanTargeters)
+    local a, t = lastAttacker, lastTargeter
+    lastAttacker, lastTargeter = nil, nil
+    local _, itype = IsInInstance()
+    local name, realm, source
+    if Fresh(a) then
+        name, realm, source = a.name, a.realm, "combat log"
+    elseif Fresh(t) then
+        name, realm, source = t.name, t.realm, "targeting"
+    end
+    pcall(LogDeath, itype, a, t, name, source)
+    if not db.settings.killPrompt then return end
+    if itype == "pvp" or itype == "arena" then return end
+    if not name then
+        if cleuStats.toMe == 0 and not warnedNoKiller then
+            warnedNoKiller = true
+            Print("Couldn't tell who killed you — the combat log isn't reaching addons. /kos deathdebug for details.")
+        end
+        return
+    end
     name, realm = ProperName(name), NormRealm(realm)
     local e = db.entries[MakeKey(name, realm)]
     if e and not e.removed and KindOf(e) == "kos" then
@@ -763,12 +841,14 @@ KoS:SetScript("OnEvent", function(self, event, ...)
         myGUID = UnitGUID("player")
         combatLogOK = CombatLogGetCurrentEventInfo ~= nil
             and pcall(self.RegisterEvent, self, "COMBAT_LOG_EVENT_UNFILTERED")
+        if self.RegisterUnitEvent then pcall(self.RegisterUnitEvent, self, "UNIT_HEALTH", "player") end
 
         ns.InitUI()
         pcall(HookTooltips)
         HookWhispers()
         CheckGroup()
         C_Timer.NewTicker(1, function()
+            if SafeBool(UnitAffectingCombat, "player") then pcall(ScanTargeters) end
             FlushDuePending()
             if Expire() then ns.Refresh() else ns.RefreshTimes() end
         end)
@@ -809,6 +889,12 @@ KoS:SetScript("OnEvent", function(self, event, ...)
 
     elseif event == "COMBAT_LOG_EVENT_UNFILTERED" then
         pcall(OnCombatLog)
+
+    elseif event == "UNIT_HEALTH" then
+        if GetTime() - lastTargeterScan > 0.25 then
+            lastTargeterScan = GetTime()
+            pcall(ScanTargeters)
+        end
 
     elseif event == "PLAYER_DEAD" then
         local ok, err = pcall(OnPlayerDead)
@@ -889,12 +975,13 @@ local HELP = {
     "/kos lock | unlock — lock/move the alert box",
     "/kos test — show a fake alert",
     "/kos lfgcheck — check the Group Finder tags are hooked in",
+    "/kos deathdebug — show what the killer prompt can see",
 }
 
 local COMMANDS = {
     list = true, show = true, add = true, remove = true, del = true, rm = true,
     sync = true, lock = true, unlock = true, test = true, debug = true, help = true,
-    lfgcheck = true,
+    lfgcheck = true, deathdebug = true,
 }
 
 local function HandleSlash(msg, kind)
@@ -966,6 +1053,18 @@ local function HandleSlash(msg, kind)
         show("UnitFullName", UnitFullName, "target")
         local n, r = UnitBestName("target")
         Print(('Addon uses: name="%s" realm="%s"'):format(tostring(n), tostring(NormRealm(r))))
+
+    elseif cmd == "deathdebug" then
+        local function ago(rec)
+            if not rec then return "none" end
+            return ("%s (%ds ago)"):format(DisplayName({ name = rec.name, realm = NormRealm(rec.realm) }),
+                math.floor(GetTime() - rec.time))
+        end
+        Print(("Killer prompt: %s"):format(db.settings.killPrompt and "on" or "off"))
+        Print(("Combat log: %s; events seen %d, aimed at you %d, hidden %d"):format(
+            combatLogOK and "registered" or "NOT available", cleuStats.seen, cleuStats.toMe, cleuStats.secret))
+        Print("Last enemy player hitting you (combat log): " .. ago(lastAttacker))
+        Print("Last enemy player targeting you: " .. ago(lastTargeter))
 
     elseif cmd == "lfgcheck" then
         if ns.LFGStatus then ns.LFGStatus() end
