@@ -116,9 +116,14 @@ function H.New(opts)
         local u = U(unit)
         if u then return u.name, u.realm end
     end
-    -- Same as Blizzard's Lua GetUnitName (built on UnitName).
+    -- Same as Blizzard's Lua GetUnitName (built on UnitName). opts.forever copies
+    -- what the Forever client does: surname in the realm slot, joined with a space.
     env.GetUnitName = function(unit, showServer)
         local n, s = env.UnitName(unit)
+        if opts.forever then
+            if s and s ~= "" then return n .. " " .. s, nil end
+            return n, nil
+        end
         if s and s ~= "" then return showServer and (n .. "-" .. s) or (n .. " (*)") end
         return n
     end

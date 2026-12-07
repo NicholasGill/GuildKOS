@@ -475,7 +475,8 @@ local function OnAddonMessage(text, sender)
     if cmd == "A" or cmd == "R" then
         local t = tonumber(f[2])
         local by, name, realm = f[3], f[4], f[5]
-        if not t or not name or name == "" or not realm or realm == "" then return end
+        if not t or not name or name == "" then return end
+        if not realm or realm == "" then realm = myRealm end   -- older versions sent "" on Forever
         if RealmRepeatsName(name, realm) then realm = myRealm end   -- older versions sent "John Smith" / "Smith"
         local reason = cmd == "A" and Clean(f[6], 100) or ""
         local kind = (f[7] == "avoid") and "avoid" or "kos"
@@ -675,11 +676,12 @@ local function OnCombatLog()
     lastAttacker = { guid = srcGUID, name = n, realm = r, time = GetTime() }
 end
 
--- Re-key entries saved as "John Smith" on realm "Smith" under your own realm.
+-- Re-key entries saved as "John Smith" on realm "Smith", or with an empty realm,
+-- under your own realm.
 local function FixDoubledNames()
     local bad = {}
     for key, e in pairs(db.entries) do
-        if RealmRepeatsName(e.name, e.realm) then bad[#bad + 1] = key end
+        if not e.realm or e.realm == "" or RealmRepeatsName(e.name, e.realm) then bad[#bad + 1] = key end
     end
     for _, key in ipairs(bad) do
         local e = db.entries[key]
@@ -739,7 +741,11 @@ KoS:SetScript("OnEvent", function(self, event, ...)
 
     elseif event == "PLAYER_LOGIN" then
         myName = UnitName("player")
-        myRealm = StripRealm(GetNormalizedRealmName and GetNormalizedRealmName() or GetRealmName())
+        -- Forever can report an empty realm name; every guildmate must agree on
+        -- the same non-empty value or synced entries get dropped.
+        myRealm = StripRealm(GetNormalizedRealmName and GetNormalizedRealmName() or "")
+        if myRealm == "" then myRealm = StripRealm(GetRealmName() or "") end
+        if myRealm == "" then myRealm = "Forever" end
         myFull = myName .. "-" .. myRealm
         C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
         FixDoubledNames()
@@ -959,7 +965,7 @@ local function HandleSlash(msg, kind)
         show("GetUnitName", GetUnitName, "target", true)
         show("UnitFullName", UnitFullName, "target")
         local n, r = UnitBestName("target")
-        Print("Addon uses: " .. tostring(n) .. " / realm " .. tostring(NormRealm(r)))
+        Print(('Addon uses: name="%s" realm="%s"'):format(tostring(n), tostring(NormRealm(r))))
 
     elseif cmd == "lfgcheck" then
         if ns.LFGStatus then ns.LFGStatus() end
