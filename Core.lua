@@ -16,6 +16,7 @@ local DEFAULTS = {
     plateIcon    = true,   -- skull over KoS nameplates
     locked       = false,  -- alert box position locked
     avoidWarn    = true,   -- warn about Avoid-list players (invites, groups, tooltips)
+    killPrompt   = true,   -- offer to add whoever killed you
 }
 
 local NEARBY_TIMEOUT   = 20    -- seconds a target stays "nearby" after its plate vanishes
@@ -91,10 +92,23 @@ end
 ns.DisplayName = DisplayName
 
 -- "First Last", "First Last-Realm" or "First" -> name, realm
+-- Some name APIs put the surname in the realm slot ("John Smith", "Smith"),
+-- which would be stored and shown as "John Smith-Smith".
+local function RealmRepeatsName(name, realm)
+    if type(name) ~= "string" or type(realm) ~= "string" or realm == "" then return false end
+    local last = name:match("(%S+)%s*$")
+    return last ~= nil and StripRealm(last):lower() == StripRealm(realm):lower()
+end
+
+local function CleanRealm(name, realm)
+    if realm == "" or RealmRepeatsName(name, realm) then return nil end
+    return realm
+end
+
 local function ParseNameInput(s)
     s = Clean(s):gsub('"', "")
     local n, r = s:match("^([^%-]+)%-(.+)$")
-    if n then return ProperName(n), StripRealm(r) end
+    if n then return ProperName(n), CleanRealm(n, StripRealm(r)) or myRealm end
     if s == "" then return nil end
     return ProperName(s), myRealm
 end
@@ -121,19 +135,38 @@ end
 -- gives the first part, try the other name APIs for one that has both.
 local function UnitBestName(unit)
     local ok, n, r = pcall(UnitName, unit)
-    if not ok or not n or IsSecret(n) or IsSecret(r) then return end
-    if n:find(" ") then return n, r end
+    if not ok or IsSecret(n) or IsSecret(r) or not n then return end
+    if n:find(" ") then return n, CleanRealm(n, r) end
     for _, fn in ipairs({ GetUnitName, UnitFullName }) do
         if fn then
             local ok2, a, b = pcall(fn, unit, true)
             if ok2 and type(a) == "string" and not IsSecret(a) and not IsSecret(b) then
                 local nm, rl = a:match("^([^%-]+)%-(.+)$")
                 nm = nm or a
-                if nm:find(" ") then return nm, rl or b or r end
+                if nm:find(" ") then return nm, CleanRealm(nm, rl or b or r) end
             end
         end
     end
-    return n, r
+    return n, CleanRealm(n, r)
+end
+
+-- Unit tokens for every player the game can currently show us.
+local function NearbyUnits()
+    local units = { "target", "mouseover", "focus" }
+    if C_NamePlate and C_NamePlate.GetNamePlates then
+        local ok, plates = pcall(C_NamePlate.GetNamePlates)
+        if ok and plates then
+            for _, p in ipairs(plates) do
+                if p.namePlateUnitToken then units[#units + 1] = p.namePlateUnitToken end
+            end
+        end
+    end
+    if IsInRaid() then
+        for i = 1, GetNumGroupMembers() do units[#units + 1] = "raid" .. i end
+    else
+        for i = 1, GetNumSubgroupMembers() do units[#units + 1] = "party" .. i end
+    end
+    return units
 end
 
 local function Zone()
@@ -443,6 +476,7 @@ local function OnAddonMessage(text, sender)
         local t = tonumber(f[2])
         local by, name, realm = f[3], f[4], f[5]
         if not t or not name or name == "" or not realm or realm == "" then return end
+        if RealmRepeatsName(name, realm) then realm = myRealm end   -- older versions sent "John Smith" / "Smith"
         local reason = cmd == "A" and Clean(f[6], 100) or ""
         local kind = (f[7] == "avoid") and "avoid" or "kos"
         local changed, key, oursNewer = ApplyEntry(name, realm, reason, by, t, cmd == "R", kind)
@@ -466,6 +500,7 @@ local function OnAddonMessage(text, sender)
     elseif cmd == "S" and db.settings.showReports then
         local name, realm, zone = f[2], f[3], f[4] or "?"
         if not name or not realm then return end
+        if RealmRepeatsName(name, realm) then realm = myRealm end
         local key = MakeKey(name, realm)
         local e = db.entries[key]
         if not e or e.removed or KindOf(e) ~= "kos" then return end
@@ -583,7 +618,7 @@ local function HookTooltips()
     TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Unit, function(tooltip)
         if tooltip ~= GameTooltip then return end
         local ok, _, unit = pcall(tooltip.GetUnit, tooltip)
-        if not ok or not unit or IsSecret(unit) then return end
+        if not ok or IsSecret(unit) or not unit then return end
         local okP, isPlayer = pcall(UnitIsPlayer, unit)
         if not okP or IsSecret(isPlayer) or not isPlayer then return end
         local n, r = UnitBestName(unit)
@@ -598,6 +633,89 @@ local function HookTooltips()
         tooltip:AddLine(label .. (e.reason ~= "" and (": " .. e.reason) or ""), cr, cg, cb, true)
         tooltip:AddLine("added by " .. (e.by or "?"), 0.6, 0.6, 0.6)
     end)
+end
+
+---------------------------------------------------------------------------
+-- Killed by a player: offer to add them
+---------------------------------------------------------------------------
+local KILLER_WINDOW = 15   -- last hostile player to hit you within this many seconds
+local FLAG_PLAYER  = COMBATLOG_OBJECT_TYPE_PLAYER or 0x400
+local FLAG_HOSTILE = COMBATLOG_OBJECT_REACTION_HOSTILE or 0x40
+local myGUID
+local lastAttacker   -- { guid, name, realm, time }
+local combatLogOK = false
+
+-- Best name for a GUID: a visible unit gives the full two-part name; otherwise
+-- fall back to the combat log name.
+local function NameForGUID(guid, logName)
+    for _, u in ipairs(NearbyUnits()) do
+        local ok, g = pcall(UnitGUID, u)
+        if ok and not IsSecret(g) and g == guid then
+            local n, r = UnitBestName(u)
+            if n then return n, r end
+        end
+    end
+    local n, r = logName:match("^([^%-]+)%-(.+)$")
+    if n then return n, CleanRealm(n, r) end
+    return logName, nil
+end
+
+local function OnCombatLog()
+    local _, sub, _, srcGUID, srcName, srcFlags, _, dstGUID = CombatLogGetCurrentEventInfo()
+    if IsSecret(dstGUID) or dstGUID ~= myGUID then return end
+    if IsSecret(sub) or IsSecret(srcGUID) or IsSecret(srcName) or IsSecret(srcFlags) then return end
+    if type(srcName) ~= "string" or type(srcFlags) ~= "number" then return end
+    if not (sub:find("_DAMAGE$") or sub == "SPELL_INSTAKILL") then return end
+    if bit.band(srcFlags, FLAG_PLAYER) == 0 or bit.band(srcFlags, FLAG_HOSTILE) == 0 then return end
+    if lastAttacker and lastAttacker.guid == srcGUID and lastAttacker.name:find(" ") then
+        lastAttacker.time = GetTime()
+        return
+    end
+    local n, r = NameForGUID(srcGUID, srcName)
+    lastAttacker = { guid = srcGUID, name = n, realm = r, time = GetTime() }
+end
+
+-- Re-key entries saved as "John Smith" on realm "Smith" under your own realm.
+local function FixDoubledNames()
+    local bad = {}
+    for key, e in pairs(db.entries) do
+        if RealmRepeatsName(e.name, e.realm) then bad[#bad + 1] = key end
+    end
+    for _, key in ipairs(bad) do
+        local e = db.entries[key]
+        db.entries[key] = nil
+        e.realm = myRealm
+        local newKey = MakeKey(e.name, myRealm)
+        local cur = db.entries[newKey]
+        if not cur or cur.t < e.t then db.entries[newKey] = e end
+    end
+end
+
+local function OnPlayerDead()
+    local a = lastAttacker
+    lastAttacker = nil
+    if not db.settings.killPrompt then return end
+    local _, itype = IsInInstance()
+    if itype == "pvp" or itype == "arena" then return end
+    local name, realm
+    if a and GetTime() - a.time <= KILLER_WINDOW then
+        name, realm = a.name, a.realm
+    elseif not combatLogOK and UnitExists("target") then
+        -- no combat log on this client: best guess is the enemy player you were fighting
+        local okP, isPlayer = pcall(UnitIsPlayer, "target")
+        local okA, canAttack = pcall(UnitCanAttack, "player", "target")
+        if okP and okA and not IsSecret(isPlayer) and not IsSecret(canAttack) and isPlayer and canAttack then
+            name, realm = UnitBestName("target")
+        end
+    end
+    if not name then return end
+    name, realm = ProperName(name), NormRealm(realm)
+    local e = db.entries[MakeKey(name, realm)]
+    if e and not e.removed and KindOf(e) == "kos" then
+        Print(("Killed by %s|r — already on the KoS list."):format(KIND_COLOR.kos .. DisplayName(e)))
+        return
+    end
+    ns.PromptKiller(name, realm, Clean("Killed me in " .. Zone(), 100))
 end
 
 ---------------------------------------------------------------------------
@@ -624,6 +742,7 @@ KoS:SetScript("OnEvent", function(self, event, ...)
         myRealm = StripRealm(GetNormalizedRealmName and GetNormalizedRealmName() or GetRealmName())
         myFull = myName .. "-" .. myRealm
         C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
+        FixDoubledNames()
 
         self:RegisterEvent("NAME_PLATE_UNIT_ADDED")
         self:RegisterEvent("NAME_PLATE_UNIT_REMOVED")
@@ -634,6 +753,10 @@ KoS:SetScript("OnEvent", function(self, event, ...)
         self:RegisterEvent("PARTY_INVITE_REQUEST")
         self:RegisterEvent("GROUP_ROSTER_UPDATE")
         self:RegisterEvent("CHAT_MSG_WHISPER")
+        self:RegisterEvent("PLAYER_DEAD")
+        myGUID = UnitGUID("player")
+        combatLogOK = CombatLogGetCurrentEventInfo ~= nil
+            and pcall(self.RegisterEvent, self, "COMBAT_LOG_EVENT_UNFILTERED")
 
         ns.InitUI()
         pcall(HookTooltips)
@@ -678,6 +801,13 @@ KoS:SetScript("OnEvent", function(self, event, ...)
         local _, author = ...
         pcall(OnWhisper, author)
 
+    elseif event == "COMBAT_LOG_EVENT_UNFILTERED" then
+        pcall(OnCombatLog)
+
+    elseif event == "PLAYER_DEAD" then
+        local ok, err = pcall(OnPlayerDead)
+        if not ok then Print("Couldn't work out who killed you: " .. tostring(err)) end
+
     elseif event == "GROUP_ROSTER_UPDATE" then
         CheckGroup()
 
@@ -711,6 +841,7 @@ function ns.HookMenus()
             local name, realm = ctx.name, ctx.server
             if IsSecret(name) or IsSecret(realm) then return end
             name = ProperName(name)
+            realm = CleanRealm(name, realm)
             if name == ProperName(myName or "") then return end
             local key = MakeKey(name, realm)
             local e = db.entries[key]
@@ -821,7 +952,8 @@ local function HandleSlash(msg, kind)
         local function show(label, fn, ...)
             if not fn then Print(label .. ": (not available)") return end
             local ok, a, b = pcall(fn, ...)
-            Print(("%s: %s | %s"):format(label, ok and tostring(a) or "error", ok and tostring(b) or ""))
+            local function q(v) return type(v) == "string" and ('"' .. v .. '"') or tostring(v) end
+            Print(("%s: name=%s realm=%s"):format(label, ok and q(a) or "error", ok and q(b) or ""))
         end
         show("UnitName", UnitName, "target")
         show("GetUnitName", GetUnitName, "target", true)

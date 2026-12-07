@@ -69,3 +69,8 @@ FOREVER / MIDNIGHT LIMITS
   are readable and everything works. Inside battlegrounds and arenas the game can
   hide names and block addon chat, so expect alerts and syncing to stay quiet there.
   It's built for world PvP.
+
+TESTS
+  Install LuaJIT (brew install luajit), then from this folder run:
+    luajit tests/run.lua
+  The tests fake the WoW API, so they run outside the game.
