@@ -193,7 +193,7 @@ test("with death debug on, a death is saved and summarized", function()
     ok(rec, "recorded")
     eq(rec.killer, "John Smith", "killer"); eq(rec.source, "combat log", "source")
     eq(rec.hits[1].srcName, "John Smith", "raw hit saved")
-    ok(A.chatHas("Death debug: killer John Smith %(via combat log%)%. Combat log hits seen 1"), "summary line")
+    ok(A.chatHas("Death debug: killer John Smith %(via combat log%)%."), "summary line")
 end)
 
 test("a saved death replays to the same result", function()
