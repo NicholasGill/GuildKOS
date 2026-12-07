@@ -1065,6 +1065,13 @@ local function HandleSlash(msg, kind)
             combatLogOK and "registered" or "NOT available", cleuStats.seen, cleuStats.toMe, cleuStats.secret))
         Print("Last enemy player hitting you (combat log): " .. ago(lastAttacker))
         Print("Last enemy player targeting you: " .. ago(lastTargeter))
+        local d = db.deathLog and db.deathLog[#db.deathLog]
+        if d then
+            Print(("Last saved death (%s, %s): killer %s via %s; combat log hits %d, hidden %d, targeters %d"):format(
+                d.when, d.zone, d.killer, d.source, #d.hits, d.hidden or 0, #d.targeters))
+        else
+            Print("No deaths saved yet.")
+        end
 
     elseif cmd == "lfgcheck" then
         if ns.LFGStatus then ns.LFGStatus() end

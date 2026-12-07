@@ -194,3 +194,12 @@ for file in list:lines() do
     end
 end
 list:close()
+
+test("/kos deathdebug shows the last saved death (survives /reload)", function()
+    local A = killerSetup()
+    A.combatLog("SPELL_DAMAGE", KILLER_GUID, "John Smith", HOSTILE_PLAYER)
+    A.fire("PLAYER_DEAD")
+    local B = H.New({ db = A.db(), units = {} }).login()   -- simulate /reload with the saved data
+    B.slash("kos", "deathdebug")
+    ok(B.chatHas("Last saved death .* killer John Smith via combat log"), "shows saved death")
+end)
