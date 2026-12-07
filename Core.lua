@@ -17,6 +17,7 @@ local DEFAULTS = {
     locked       = false,  -- alert box position locked
     avoidWarn    = true,   -- warn about Avoid-list players (invites, groups, tooltips)
     killPrompt   = true,   -- offer to add whoever killed you
+    deathDebug   = false,  -- save each death to deathLog and summarize it in chat
 }
 
 local NEARBY_TIMEOUT   = 20    -- seconds a target stays "nearby" after its plate vanishes
@@ -475,7 +476,8 @@ local function OnAddonMessage(text, sender)
     if cmd == "A" or cmd == "R" then
         local t = tonumber(f[2])
         local by, name, realm = f[3], f[4], f[5]
-        if not t or not name or name == "" or not realm or realm == "" then return end
+        if not t or not name or name == "" then return end
+        if not realm or realm == "" then realm = myRealm end   -- older versions sent "" on Forever
         if RealmRepeatsName(name, realm) then realm = myRealm end   -- older versions sent "John Smith" / "Smith"
         local reason = cmd == "A" and Clean(f[6], 100) or ""
         local kind = (f[7] == "avoid") and "avoid" or "kos"
@@ -648,7 +650,7 @@ local combatLogOK = false
 -- Best name for a GUID: a visible unit gives the full two-part name; otherwise
 -- fall back to the combat log name.
 local function NameForGUID(guid, logName)
-    for _, u in ipairs(NearbyUnits()) do
+    for _, u in ipairs(guid and NearbyUnits() or {}) do
         local ok, g = pcall(UnitGUID, u)
         if ok and not IsSecret(g) and g == guid then
             local n, r = UnitBestName(u)
@@ -660,10 +662,57 @@ local function NameForGUID(guid, logName)
     return logName, nil
 end
 
+local cleuStats = { seen = 0, toMe = 0, secret = 0 }
+local lastTargeter   -- { name, realm, time }: last enemy player seen targeting you in combat
+local lastTargeterScan = 0
+
+local function SafeBool(fn, ...)
+    local ok, v = pcall(fn, ...)
+    return ok and not IsSecret(v) and v and true or false
+end
+
+-- Raw observations kept for the death log (saved so a real death can be replayed in tests).
+local recentHits, recentTargeters = {}, {}
+local function Raw(v) if IsSecret(v) then return "<secret>" end return v end
+local function Remember(buf, rec)
+    buf[#buf + 1] = rec
+    if #buf > 10 then table.remove(buf, 1) end
+end
+
+-- The combat log can be hidden from addons on the modern client, so also note
+-- any enemy player who is targeting you while you're fighting.
+local function ScanTargeters()
+    for _, u in ipairs(NearbyUnits()) do
+        if SafeBool(UnitExists, u) and SafeBool(UnitIsPlayer, u)
+            and SafeBool(UnitCanAttack, "player", u) and SafeBool(UnitIsUnit, u .. "target", "player") then
+            local n, r = UnitBestName(u)
+            if n then
+                lastTargeter = { name = n, realm = r, time = GetTime() }
+                local last = recentTargeters[#recentTargeters]
+                if last and last.name == n then
+                    last.time = GetTime()
+                else
+                    local okN, rawName, rawRealm = pcall(UnitName, u)
+                    Remember(recentTargeters, { time = GetTime(), name = n, realm = r,
+                        unitName = okN and Raw(rawName) or nil, unitRealm = okN and Raw(rawRealm) or nil })
+                end
+            end
+        end
+    end
+end
+
 local function OnCombatLog()
+    cleuStats.seen = cleuStats.seen + 1
     local _, sub, _, srcGUID, srcName, srcFlags, _, dstGUID = CombatLogGetCurrentEventInfo()
-    if IsSecret(dstGUID) or dstGUID ~= myGUID then return end
-    if IsSecret(sub) or IsSecret(srcGUID) or IsSecret(srcName) or IsSecret(srcFlags) then return end
+    if IsSecret(dstGUID) then cleuStats.secret = cleuStats.secret + 1 return end
+    if dstGUID ~= myGUID then return end
+    cleuStats.toMe = cleuStats.toMe + 1
+    Remember(recentHits, { time = GetTime(), sub = Raw(sub), srcGUID = Raw(srcGUID),
+        srcName = Raw(srcName), srcFlags = Raw(srcFlags) })
+    if IsSecret(sub) or IsSecret(srcGUID) or IsSecret(srcName) or IsSecret(srcFlags) then
+        cleuStats.secret = cleuStats.secret + 1
+        return
+    end
     if type(srcName) ~= "string" or type(srcFlags) ~= "number" then return end
     if not (sub:find("_DAMAGE$") or sub == "SPELL_INSTAKILL") then return end
     if bit.band(srcFlags, FLAG_PLAYER) == 0 or bit.band(srcFlags, FLAG_HOSTILE) == 0 then return end
@@ -675,11 +724,12 @@ local function OnCombatLog()
     lastAttacker = { guid = srcGUID, name = n, realm = r, time = GetTime() }
 end
 
--- Re-key entries saved as "John Smith" on realm "Smith" under your own realm.
+-- Re-key entries saved as "John Smith" on realm "Smith", or with an empty realm,
+-- under your own realm.
 local function FixDoubledNames()
     local bad = {}
     for key, e in pairs(db.entries) do
-        if RealmRepeatsName(e.name, e.realm) then bad[#bad + 1] = key end
+        if not e.realm or e.realm == "" or RealmRepeatsName(e.name, e.realm) then bad[#bad + 1] = key end
     end
     for _, key in ipairs(bad) do
         local e = db.entries[key]
@@ -691,23 +741,160 @@ local function FixDoubledNames()
     end
 end
 
-local function OnPlayerDead()
-    local a = lastAttacker
-    lastAttacker = nil
-    if not db.settings.killPrompt then return end
-    local _, itype = IsInInstance()
-    if itype == "pvp" or itype == "arena" then return end
-    local name, realm
-    if a and GetTime() - a.time <= KILLER_WINDOW then
-        name, realm = a.name, a.realm
-    elseif not combatLogOK and UnitExists("target") then
-        -- no combat log on this client: best guess is the enemy player you were fighting
-        local okP, isPlayer = pcall(UnitIsPlayer, "target")
-        local okA, canAttack = pcall(UnitCanAttack, "player", "target")
-        if okP and okA and not IsSecret(isPlayer) and not IsSecret(canAttack) and isPlayer and canAttack then
-            name, realm = UnitBestName("target")
+---------------------------------------------------------------------------
+-- Death recap: Blizzard's own record of the hits that killed you. It works when
+-- the combat log is hidden from addons, and its first entry is the killing blow.
+---------------------------------------------------------------------------
+local FLAG_PET      = COMBATLOG_OBJECT_TYPE_PET or 0x1000
+local FLAG_GUARDIAN = COMBATLOG_OBJECT_TYPE_GUARDIAN or 0x2000
+local RECAP_TRIES, RECAP_DELAY = 12, 0.25   -- the recap can take a moment to appear
+local lastRecapLink
+local deathSeq = 0
+
+local function Field(ev, k)
+    local v = ev[k]
+    if IsSecret(v) then return nil end
+    return v
+end
+
+local function RecapLink()
+    if not C_DeathRecap.GetRecapLink then return end
+    local ok, link = pcall(C_DeathRecap.GetRecapLink)
+    if ok and type(link) == "string" and not IsSecret(link) then return link end
+end
+
+-- The latest recap's events, or nil if there isn't a new readable one yet.
+local function ReadRecap()
+    if not C_DeathRecap or not C_DeathRecap.HasRecapEvents or not C_DeathRecap.GetRecapEvents then return end
+    if not SafeBool(C_DeathRecap.HasRecapEvents) then return end
+    local link = RecapLink()
+    if link and link == lastRecapLink then return end   -- still the previous death's recap
+    local ok, events = pcall(C_DeathRecap.GetRecapEvents)
+    if not ok or IsSecret(events) or type(events) ~= "table" or #events == 0 then return end
+    return events, link
+end
+
+-- A full "First Last" for a (possibly first-name-only) name, from players seen
+-- around the death.
+local function FullNameFromSeen(name, death)
+    local lname, first = name:lower(), (FirstWord(name) or name):lower()
+    local function match(n) return n and (n:lower() == lname or (FirstWord(n) or n):lower() == first) end
+    for i = #death.targeters, 1, -1 do
+        local t = death.targeters[i]
+        if match(t.name) then return t.name, t.realm end
+    end
+    for _, u in ipairs(NearbyUnits()) do
+        if SafeBool(UnitIsPlayer, u) then
+            local n, r = UnitBestName(u)
+            if match(n) then return n, r end
         end
     end
+end
+
+-- "player", "pet", "npc", "none" (no source, e.g. falling or hidden) or "unknown".
+local function SourceKind(ev, death)
+    if Field(ev, "hideCaster") then return "none" end
+    local guid, flags, name = Field(ev, "sourceGUID"), Field(ev, "sourceFlags"), Field(ev, "sourceName")
+    if type(guid) == "string" and guid ~= "" then
+        if guid:find("^Player%-") then return "player" end
+        if guid:find("^Pet%-") then return "pet" end
+        return "npc"
+    end
+    if type(flags) == "number" then
+        if bit.band(flags, FLAG_PLAYER) ~= 0 then return "player" end
+        if bit.band(flags, FLAG_PET + FLAG_GUARDIAN) ~= 0 then return "pet" end
+        return "npc"
+    end
+    if type(name) ~= "string" or name == "" then return "none" end
+    if FullNameFromSeen(name, death) then return "player" end
+    return "unknown"
+end
+
+local function RecapName(ev, death)
+    local name, guid = Field(ev, "sourceName"), Field(ev, "sourceGUID")
+    if type(name) ~= "string" or name == "" then return end
+    local n, r = NameForGUID(type(guid) == "string" and guid or nil, name)
+    if not n:find(" ") then
+        local fn, fr = FullNameFromSeen(n, death)
+        if fn then n, r = fn, fr end
+    end
+    return n, r
+end
+
+-- Returns name, realm, verdict. verdict "player" = found the killer,
+-- "notplayer" = something else killed you, nil = recap didn't say.
+local function KillerFromRecap(events, death)
+    local kind = SourceKind(events[1], death)
+    if kind == "player" then
+        local n, r = RecapName(events[1], death)
+        if n then return n, r, "player" end
+        return nil, nil, nil
+    end
+    if kind == "npc" or kind == "unknown" then return nil, nil, "notplayer" end
+    -- killing blow from a pet, the environment or a hidden source: look back for a player
+    for i = 2, #events do
+        if SourceKind(events[i], death) == "player" then
+            local n, r = RecapName(events[i], death)
+            if n then return n, r, "player" end
+        end
+    end
+    return nil, nil, nil
+end
+
+local function Fresh(rec, at) return rec and at - rec.time <= KILLER_WINDOW end
+
+-- Save what the addon saw around a death (last 5 deaths) so it can be turned into a test.
+local function LogDeath(death, events, name, source)
+    local function ago(list)
+        local out = {}
+        for _, r in ipairs(list) do
+            local c = {}
+            for k, v in pairs(r) do c[k] = v end
+            c.time, c.secondsBeforeDeath = nil, math.floor((death.time - r.time) * 10) / 10
+            out[#out + 1] = c
+        end
+        return out
+    end
+    local recap
+    if events then
+        recap = {}
+        for i, ev in ipairs(events) do
+            local c = {}
+            for k, v in pairs(ev) do if type(v) ~= "table" then c[k] = Raw(v) end end
+            recap[i] = c
+        end
+    end
+    db.deathLog = db.deathLog or {}
+    table.insert(db.deathLog, {
+        when = date("%Y-%m-%d %H:%M:%S"), zone = Zone(), instance = death.itype,
+        combatLog = combatLogOK, seen = cleuStats.seen, toMe = cleuStats.toMe, hidden = cleuStats.secret,
+        recapAPI = C_DeathRecap ~= nil, recap = recap,
+        hits = ago(death.hits), targeters = ago(death.targeters),
+        fromCombatLog = death.a and death.a.name, fromTargeting = death.t and death.t.name,
+        killer = name or "none", source = source or "none",
+    })
+    while #db.deathLog > 5 do table.remove(db.deathLog, 1) end
+end
+
+local function FinishDeath(death, events)
+    local name, realm, verdict
+    if events then name, realm, verdict = KillerFromRecap(events, death) end
+    local source = name and "death recap" or nil
+    if verdict == nil then   -- recap missing or didn't say: fall back
+        if Fresh(death.a, death.time) then
+            name, realm, source = death.a.name, death.a.realm, "combat log"
+        elseif Fresh(death.t, death.time) then
+            name, realm, source = death.t.name, death.t.realm, "targeting"
+        end
+    end
+    if db.settings.deathDebug then
+        pcall(LogDeath, death, events, name, source)
+        Print(("Death debug: killer %s (via %s). Recap entries %d, enemies targeting you %d."):format(
+            name or "unknown", source or (verdict == "notplayer" and "recap: not a player" or "nothing"),
+            events and #events or 0, #death.targeters))
+    end
+    if not db.settings.killPrompt then return end
+    if death.itype == "pvp" or death.itype == "arena" then return end
     if not name then return end
     name, realm = ProperName(name), NormRealm(realm)
     local e = db.entries[MakeKey(name, realm)]
@@ -716,6 +903,31 @@ local function OnPlayerDead()
         return
     end
     ns.PromptKiller(name, realm, Clean("Killed me in " .. Zone(), 100))
+end
+
+local function WaitForRecap(death, tries)
+    if death.seq ~= deathSeq then return end   -- a newer death took over
+    local events, link = ReadRecap()
+    if events or not C_DeathRecap or tries >= RECAP_TRIES then
+        if events then lastRecapLink = link end
+        local ok, err = pcall(FinishDeath, death, events)
+        if not ok then Print("Couldn't work out who killed you: " .. tostring(err)) end
+        return
+    end
+    C_Timer.After(RECAP_DELAY, function() WaitForRecap(death, tries + 1) end)
+end
+
+local function OnPlayerDead()
+    pcall(ScanTargeters)
+    deathSeq = deathSeq + 1
+    local _, itype = IsInInstance()
+    local death = {
+        seq = deathSeq, time = GetTime(), itype = itype, a = lastAttacker, t = lastTargeter,
+        hits = { unpack(recentHits) }, targeters = { unpack(recentTargeters) },
+    }
+    lastAttacker, lastTargeter = nil, nil
+    wipe(recentHits); wipe(recentTargeters)
+    WaitForRecap(death, 0)
 end
 
 ---------------------------------------------------------------------------
@@ -739,7 +951,11 @@ KoS:SetScript("OnEvent", function(self, event, ...)
 
     elseif event == "PLAYER_LOGIN" then
         myName = UnitName("player")
-        myRealm = StripRealm(GetNormalizedRealmName and GetNormalizedRealmName() or GetRealmName())
+        -- Forever can report an empty realm name; every guildmate must agree on
+        -- the same non-empty value or synced entries get dropped.
+        myRealm = StripRealm(GetNormalizedRealmName and GetNormalizedRealmName() or "")
+        if myRealm == "" then myRealm = StripRealm(GetRealmName() or "") end
+        if myRealm == "" then myRealm = "Forever" end
         myFull = myName .. "-" .. myRealm
         C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
         FixDoubledNames()
@@ -757,12 +973,14 @@ KoS:SetScript("OnEvent", function(self, event, ...)
         myGUID = UnitGUID("player")
         combatLogOK = CombatLogGetCurrentEventInfo ~= nil
             and pcall(self.RegisterEvent, self, "COMBAT_LOG_EVENT_UNFILTERED")
+        if self.RegisterUnitEvent then pcall(self.RegisterUnitEvent, self, "UNIT_HEALTH", "player") end
 
         ns.InitUI()
         pcall(HookTooltips)
         HookWhispers()
         CheckGroup()
         C_Timer.NewTicker(1, function()
+            if SafeBool(UnitAffectingCombat, "player") then pcall(ScanTargeters) end
             FlushDuePending()
             if Expire() then ns.Refresh() else ns.RefreshTimes() end
         end)
@@ -803,6 +1021,12 @@ KoS:SetScript("OnEvent", function(self, event, ...)
 
     elseif event == "COMBAT_LOG_EVENT_UNFILTERED" then
         pcall(OnCombatLog)
+
+    elseif event == "UNIT_HEALTH" then
+        if GetTime() - lastTargeterScan > 0.25 then
+            lastTargeterScan = GetTime()
+            pcall(ScanTargeters)
+        end
 
     elseif event == "PLAYER_DEAD" then
         local ok, err = pcall(OnPlayerDead)
@@ -883,12 +1107,14 @@ local HELP = {
     "/kos lock | unlock — lock/move the alert box",
     "/kos test — show a fake alert",
     "/kos lfgcheck — check the Group Finder tags are hooked in",
+    "/kos deathdebug — turn death debugging on/off (saves and summarizes each death)",
+    "/kos deathdebug show — show what the killer prompt can see",
 }
 
 local COMMANDS = {
     list = true, show = true, add = true, remove = true, del = true, rm = true,
     sync = true, lock = true, unlock = true, test = true, debug = true, help = true,
-    lfgcheck = true,
+    lfgcheck = true, deathdebug = true,
 }
 
 local function HandleSlash(msg, kind)
@@ -959,7 +1185,41 @@ local function HandleSlash(msg, kind)
         show("GetUnitName", GetUnitName, "target", true)
         show("UnitFullName", UnitFullName, "target")
         local n, r = UnitBestName("target")
-        Print("Addon uses: " .. tostring(n) .. " / realm " .. tostring(NormRealm(r)))
+        Print(('Addon uses: name="%s" realm="%s"'):format(tostring(n), tostring(NormRealm(r))))
+
+    elseif cmd == "deathdebug" and rest:lower() ~= "show" then
+        local arg = rest:lower()
+        if arg == "on" then db.settings.deathDebug = true
+        elseif arg == "off" then db.settings.deathDebug = false
+        else db.settings.deathDebug = not db.settings.deathDebug end
+        Print("Death debug " .. (db.settings.deathDebug
+            and "on: deaths are saved and summarized in chat. /kos deathdebug show for details."
+            or "off."))
+
+    elseif cmd == "deathdebug" then
+        local function ago(rec)
+            if not rec then return "none" end
+            return ("%s (%ds ago)"):format(DisplayName({ name = rec.name, realm = NormRealm(rec.realm) }),
+                math.floor(GetTime() - rec.time))
+        end
+        Print(("Killer prompt: %s"):format(db.settings.killPrompt and "on" or "off"))
+        Print(("Combat log: %s; events seen %d, aimed at you %d, hidden %d"):format(
+            combatLogOK and "registered" or "NOT available", cleuStats.seen, cleuStats.toMe, cleuStats.secret))
+        Print("Last enemy player hitting you (combat log): " .. ago(lastAttacker))
+        Print("Last enemy player targeting you: " .. ago(lastTargeter))
+        Print("Death recap: " .. (C_DeathRecap and C_DeathRecap.GetRecapEvents and "available" or "NOT available"))
+        local d = db.deathLog and db.deathLog[#db.deathLog]
+        if d then
+            Print(("Last saved death (%s, %s): killer %s via %s; recap entries %d, targeters %d"):format(
+                d.when, d.zone, d.killer, d.source, d.recap and #d.recap or 0, #d.targeters))
+            local kb = d.recap and d.recap[1]
+            if kb then
+                Print(("  Killing blow: %s from %s (guid %s, flags %s)"):format(tostring(kb.spellName or kb.event),
+                    tostring(kb.sourceName), tostring(kb.sourceGUID), tostring(kb.sourceFlags)))
+            end
+        else
+            Print("No deaths saved yet.")
+        end
 
     elseif cmd == "lfgcheck" then
         if ns.LFGStatus then ns.LFGStatus() end
