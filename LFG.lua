@@ -21,15 +21,24 @@ local function Forbidden(f)
     if not ok then return true end
     return forb and true or false
 end
+-- IsShown/IsVisible/GetHeight can return secret values on newer clients;
+-- testing or comparing one throws, so treat secret as "no".
 local function SafeShown(f)
     if Forbidden(f) then return false end
     local ok, shown = pcall(f.IsShown, f)
-    return ok and shown and true or false
+    if not ok or IsSecret(shown) then return false end
+    return shown and true or false
 end
 local function SafeVisible(f)
     if Forbidden(f) then return false end
     local ok, vis = pcall(f.IsVisible, f)
-    return ok and vis and true or false
+    if not ok or IsSecret(vis) then return false end
+    return vis and true or false
+end
+local function SafeHeight(f)
+    local ok, h = pcall(f.GetHeight, f)
+    if not ok or IsSecret(h) or type(h) ~= "number" then return 0 end
+    return h
 end
 
 local TAG_TEXT = { kos = "|cffff4040[KoS]|r", avoid = "|cffffa040[AVOID]|r" }
@@ -127,8 +136,7 @@ local function FindRoot()
     local localized = LOOKING_FOR_GROUP and LOOKING_FOR_GROUP:lower()
     if localized then TITLES[localized] = true end
     for _, f in ipairs({ UIParent:GetChildren() }) do
-        if SafeShown(f) and not Forbidden(f)
-            and (f:GetHeight() or 0) > 200 and HasTitle(f, 3) then
+        if SafeShown(f) and SafeHeight(f) > 200 and HasTitle(f, 3) then
             return f
         end
     end
@@ -188,10 +196,23 @@ end
 ---------------------------------------------------------------------------
 local function OnTooltipShow(tt)
     if disabled or tt.GuildKoSBusy then return end
+    -- Only touch tooltips belonging to the LFG window; reading and editing every
+    -- GameTooltip spreads taint into Blizzard's own tooltip code.
+    if not root or not SafeShown(root) then return end
+    local okO, owner = pcall(tt.GetOwner, tt)
+    if not okO or IsSecret(owner) or not owner then return end
+    local p, depth = owner, 0
+    while p and p ~= root and depth < 12 do
+        if Forbidden(p) then return end
+        p, depth = p:GetParent(), depth + 1
+    end
+    if p ~= root then return end
     local okU, _, unit = pcall(tt.GetUnit, tt)
-    if okU and unit then return end   -- unit tooltips are handled in Core
+    if okU and (IsSecret(unit) or unit) then return end   -- unit tooltips are handled in Core
+    local okN, numLines = pcall(tt.NumLines, tt)
+    if not okN or IsSecret(numLines) or type(numLines) ~= "number" then return end
     local map, found, leader = NameMap(), {}, nil
-    for i = 1, math.min(tt:NumLines() or 0, 30) do
+    for i = 1, math.min(numLines, 30) do
         local fs = _G[tt:GetName() .. "TextLeft" .. i]
         local t = fs and Strip(fs:GetText())
         if t and t:find(" ") then

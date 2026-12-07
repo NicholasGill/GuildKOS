@@ -185,6 +185,38 @@ StaticPopupDialogs["GUILDKOS_EDIT_REASON"] = {
     EditBoxOnEscapePressed = function(self) self:GetParent():Hide() end,
 }
 
+StaticPopupDialogs["GUILDKOS_KILLED"] = {
+    text = "You were killed by %s.\nAdd this person to the KoS list?\nReason (optional):",
+    button1 = ADD or "Add",
+    button2 = NO or "No",
+    hasEditBox = true,
+    maxLetters = 100,
+    timeout = 0,
+    whileDead = true,
+    hideOnEscape = true,
+    OnShow = function(self, data)
+        data = data or self.data or {}
+        local eb = PopupEditBox(self)
+        eb:SetText(data.reason or "")
+        eb:HighlightText()
+    end,
+    OnAccept = function(self, data)
+        data = data or self.data or {}
+        KoS:Add(data.name, data.realm, PopupEditBox(self):GetText(), "kos")
+    end,
+    EditBoxOnEnterPressed = function(self, data)
+        data = data or self:GetParent().data or {}
+        KoS:Add(data.name, data.realm, self:GetText(), "kos")
+        self:GetParent():Hide()
+    end,
+    EditBoxOnEscapePressed = function(self) self:GetParent():Hide() end,
+}
+
+function ns.PromptKiller(name, realm, reason)
+    StaticPopup_Show("GUILDKOS_KILLED", "|cffff5555" .. ns.DisplayName({ name = name, realm = realm }) .. "|r",
+        nil, { name = name, realm = realm, reason = reason })
+end
+
 function ns.EditReason(key)
     local e = ns.db.entries[key]
     if not e or e.removed then return end
@@ -304,6 +336,7 @@ local function BuildList()
         { "showReports",  "Show guild sightings" },
         { "locked",       "Lock alert box" },
         { "avoidWarn",    "Warn about Avoid players" },
+        { "killPrompt",   "Ask to add my killer" },
     }
     for i, o in ipairs(opts) do
         local cb = CreateFrame("CheckButton", nil, list, "UICheckButtonTemplate")
