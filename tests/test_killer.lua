@@ -138,7 +138,6 @@ test("dying to a mob shows nothing", function()
     A.fire("PLAYER_DEAD")
     eq(#A.env.__popups, 0, "popups")
     eq(#A.env.__chat, 0, "chat messages")
-    eq(A.db().deathLog[1].killer, "none", "still logged for debugging")
 end)
 
 test("enemy who targeted you long before you died is not blamed", function()
@@ -155,27 +154,52 @@ end)
 test("/kos deathdebug reports what it can see", function()
     local A = killerSetup()
     A.combatLog("SPELL_DAMAGE", KILLER_GUID, "John Smith", HOSTILE_PLAYER)
-    A.slash("kos", "deathdebug")
+    A.slash("kos", "deathdebug show")
     ok(A.chatHas("Combat log: registered; events seen 1, aimed at you 1"), "combat log stats")
     ok(A.chatHas("hitting you %(combat log%): John Smith"), "last attacker")
 end)
 
 ---------------------------------------------------------------------------
--- Death log: every death is saved to GuildKoSDB.deathLog and can be replayed.
+-- Death debug (/kos deathdebug): off by default; when on, each death is saved
+-- to GuildKoSDB.deathLog and can be replayed.
 ---------------------------------------------------------------------------
-test("a death is saved to the death log", function()
+test("death debug is off by default: nothing saved, nothing printed", function()
     local A = killerSetup()
+    A.combatLog("SPELL_DAMAGE", KILLER_GUID, "John Smith", HOSTILE_PLAYER)
+    A.env.__chat = {}
+    A.fire("PLAYER_DEAD")
+    eq(A.db().deathLog, nil, "death log")
+    ok(not A.chatHas("Death debug"), "no debug chat")
+end)
+
+test("/kos deathdebug toggles on and off", function()
+    local A = killerSetup()
+    A.slash("kos", "deathdebug")
+    eq(A.db().settings.deathDebug, true, "on")
+    A.slash("kos", "deathdebug")
+    eq(A.db().settings.deathDebug, false, "off")
+    A.slash("kos", "deathdebug on")
+    eq(A.db().settings.deathDebug, true, "explicit on")
+    A.slash("kos", "deathdebug off")
+    eq(A.db().settings.deathDebug, false, "explicit off")
+end)
+
+test("with death debug on, a death is saved and summarized", function()
+    local A = killerSetup()
+    A.slash("kos", "deathdebug on")
     A.combatLog("SPELL_DAMAGE", KILLER_GUID, "John Smith", HOSTILE_PLAYER)
     A.fire("PLAYER_DEAD")
     local rec = A.db().deathLog[1]
     ok(rec, "recorded")
     eq(rec.killer, "John Smith", "killer"); eq(rec.source, "combat log", "source")
     eq(rec.hits[1].srcName, "John Smith", "raw hit saved")
+    ok(A.chatHas("Death debug: killer John Smith %(via combat log%)%. Combat log hits seen 1"), "summary line")
 end)
 
 test("a saved death replays to the same result", function()
     local A = H.New({ forever = true, realm = "", badEvents = { COMBAT_LOG_EVENT_UNFILTERED = true },
         units = { nameplate1 = targeter() }, plates = { { namePlateUnitToken = "nameplate1" } } }).login()
+    A.slash("kos", "deathdebug on")
     A.env.__inCombat = true
     A.tick(1)
     A.fire("PLAYER_DEAD")
@@ -205,9 +229,10 @@ list:close()
 
 test("/kos deathdebug shows the last saved death (survives /reload)", function()
     local A = killerSetup()
+    A.slash("kos", "deathdebug on")
     A.combatLog("SPELL_DAMAGE", KILLER_GUID, "John Smith", HOSTILE_PLAYER)
     A.fire("PLAYER_DEAD")
     local B = H.New({ db = A.db(), units = {} }).login()   -- simulate /reload with the saved data
-    B.slash("kos", "deathdebug")
+    B.slash("kos", "deathdebug show")
     ok(B.chatHas("Last saved death .* killer John Smith via combat log"), "shows saved death")
 end)

@@ -17,6 +17,7 @@ local DEFAULTS = {
     locked       = false,  -- alert box position locked
     avoidWarn    = true,   -- warn about Avoid-list players (invites, groups, tooltips)
     killPrompt   = true,   -- offer to add whoever killed you
+    deathDebug   = false,  -- save each death to deathLog and summarize it in chat
 }
 
 local NEARBY_TIMEOUT   = 20    -- seconds a target stays "nearby" after its plate vanishes
@@ -764,7 +765,6 @@ local function LogDeath(itype, a, t, name, source)
         killer = name or "none", source = source or "none",
     })
     while #db.deathLog > 5 do table.remove(db.deathLog, 1) end
-    wipe(recentHits); wipe(recentTargeters)
 end
 
 local function OnPlayerDead()
@@ -778,7 +778,12 @@ local function OnPlayerDead()
     elseif Fresh(t) then
         name, realm, source = t.name, t.realm, "targeting"
     end
-    pcall(LogDeath, itype, a, t, name, source)
+    if db.settings.deathDebug then
+        pcall(LogDeath, itype, a, t, name, source)
+        Print(("Death debug: killer %s (via %s). Combat log hits seen %d, enemies targeting you %d."):format(
+            name or "unknown", source or "nothing", #recentHits, #recentTargeters))
+    end
+    wipe(recentHits); wipe(recentTargeters)
     if not db.settings.killPrompt then return end
     if itype == "pvp" or itype == "arena" then return end
     if not name then
@@ -970,7 +975,8 @@ local HELP = {
     "/kos lock | unlock — lock/move the alert box",
     "/kos test — show a fake alert",
     "/kos lfgcheck — check the Group Finder tags are hooked in",
-    "/kos deathdebug — show what the killer prompt can see",
+    "/kos deathdebug — turn death debugging on/off (saves and summarizes each death)",
+    "/kos deathdebug show — show what the killer prompt can see",
 }
 
 local COMMANDS = {
@@ -1048,6 +1054,15 @@ local function HandleSlash(msg, kind)
         show("UnitFullName", UnitFullName, "target")
         local n, r = UnitBestName("target")
         Print(('Addon uses: name="%s" realm="%s"'):format(tostring(n), tostring(NormRealm(r))))
+
+    elseif cmd == "deathdebug" and rest:lower() ~= "show" then
+        local arg = rest:lower()
+        if arg == "on" then db.settings.deathDebug = true
+        elseif arg == "off" then db.settings.deathDebug = false
+        else db.settings.deathDebug = not db.settings.deathDebug end
+        Print("Death debug " .. (db.settings.deathDebug
+            and "on: deaths are saved and summarized in chat. /kos deathdebug show for details."
+            or "off."))
 
     elseif cmd == "deathdebug" then
         local function ago(rec)
